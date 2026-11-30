@@ -26,6 +26,7 @@ import sys
 
 from simulation.Simulation import Simulation
 from util import Logging
+from util import ExperimentConfig
 import json
 import os
 import logging
@@ -47,21 +48,36 @@ logger = Logging.get_logger()
 
 if __name__ == '__main__':
     
-    # Generate this run's random seed. It is reused for both the baseline and policy simulations and is
-    # written to carbon_savings_summary.txt.
-    seed_override = os.environ.get("ORACLE_SEED")
-    run_seed = (
-        int(seed_override)
-        if seed_override is not None
-        else random.randint(0, 2**32 - 1)
-    )
-
-    logger.info(f"Run seed: {run_seed}")
-
     project_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     # Load the main configuration (simulation window, timestep, routing policy, list of site files, output).
-    with open(project_dir + '/configs/config.json') as f:
+    # Default is configs/config.json; the ORACLE_CONFIG environment variable can name another file
+    # (the experiment GUI uses this). Site files are looked up next to the global config file.
+    config_file = ExperimentConfig.config_path(project_dir)
+    with open(config_file) as f:
         config = json.load(f)
+
+    # Configs with an optional "experiment" block (e.g. from the GUI) are validated before anything runs.
+    if ExperimentConfig.has_experiment(config):
+        errors, warnings = ExperimentConfig.validate(config, os.path.dirname(config_file))
+        for warning in warnings:
+            print(f"WARNING: {warning}")
+        if errors:
+            for error in errors:
+                print(f"CONFIG ERROR: {error}", file=sys.stderr)
+            sys.exit(2)
+
+    # Generate this run's random seed. It is reused for both the baseline and policy simulations and is
+    # written to carbon_savings_summary.txt. Precedence: ORACLE_SEED, then experiment.seed, then random.
+    seed_override = os.environ.get("ORACLE_SEED")
+    config_seed = ExperimentConfig.configured_seed(config)
+    if seed_override is not None:
+        run_seed, seed_source = int(seed_override), "ORACLE_SEED"
+    elif config_seed is not None:
+        run_seed, seed_source = config_seed, "experiment.seed"
+    else:
+        run_seed, seed_source = random.randint(0, 2**32 - 1), "random"
+
+    logger.info(f"Run seed: {run_seed}")
 
     output_cfg = config.setdefault("output", {})
     verbosity_raw = output_cfg.get("verbosity")
@@ -79,13 +95,14 @@ if __name__ == '__main__':
 
     Logging.configure_logger(logger, logging_level, run_dir)
     logger.info(f'Writing run output to {run_dir}')
+    print(f'Run output directory: {run_dir}')
 
     if verbosity_raw != config["output"]["verbosity"]:
         logger.warning(f"Invalid verbosity value '{verbosity_raw}', defaulting to 'high'")
 
 
     # Load the individual site configurations (cluster hardware, carbon-intensity file, jobs, temporal policy).
-    config_dir = os.path.dirname(os.path.abspath(os.path.join(project_dir, 'configs/config.json')))
+    config_dir = os.path.dirname(config_file)
     resolved_sites = []
     for site_path in config["sites"]:
         with open(os.path.join(config_dir, site_path)) as site_file:
@@ -105,6 +122,22 @@ if __name__ == '__main__':
             "savings_policy": site.get("savings_policy", "none"),
             "temporal_shifting": site.get("temporal_shifting", config["Simulation"].get("temporal_shifting", {"policy": "none"}))
         })
+    # Apply the optional experiment block (temporal policy, workload level) to every site. No-op without it.
+    applied = ExperimentConfig.apply_experiment(config, cluster_configs)
+
+    # Record exactly what this run uses: settings, seed and the final per-site configuration.
+    with open(os.path.join(run_dir, 'effective_config.json'), 'w') as outfile:
+        json.dump({
+            "config_file": config_file,
+            "seed": run_seed,
+            "seed_source": seed_source,
+            "applied_experiment_settings": applied,
+            "Simulation": config["Simulation"],
+            "output": config["output"],
+            "experiment": config.get("experiment"),
+            "sites": cluster_configs,
+        }, outfile, indent=4)
+        outfile.write('\n')
     # Baseline = the same sites and workload, but origin-site routing and immediate job submission.
     baseline_config, baseline_cluster_configs = Simulation.baseline_config(config, cluster_configs, run_dir)
 
