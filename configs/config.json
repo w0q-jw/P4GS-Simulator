@@ -1,21 +1,22 @@
 {
-    "Simulation" : {
-        "desired_starttime" : "2026-01-05 16:00",
-        "simulation_length" : 604800,
-        "timestep" : 600,
-        "routing" : {"policy" : "origin_site"}
-    
+    "Simulation": {
+        "desired_starttime": "2026-01-05 16:00",
+        "simulation_length": 604800,
+        "max_drain_time": 345600,
+        "timestep": 600,
+        "routing": {
+            "policy": "capacity_aware_CI"
+        }
     },
-
-    "sites" : [
+    "sites": [
         "Scot.json",
         "UoM.json",
         "RAL.json"
     ],
-    "output" : {
-        "verbosity" : "medium",
-        "debug" : false,
-        "log_dir" : "logs/runs",
-        "run_label" : "3site_winter_week_med"
+    "output": {
+        "verbosity": "medium",
+        "debug": false,
+        "log_dir": "logs/runs",
+        "run_label": "3site_winter_week_med"
     }
 }

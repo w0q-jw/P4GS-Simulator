@@ -50,6 +50,9 @@ class JobScheduler():
         self._atlas_hourly  = ATLASJobFactory('ATLAS-Hourly-', origin_site=self._site_id)
         self._lhcb_hourly   = LHCbJobFactory('LHCb-Hourly-', origin_site=self._site_id)
 
+        # Drain period flag: when True no new jobs are generated (see set_draining).
+        self._draining = False
+
         # Seed the cluster with initial jobs
         # Format for initial jobs is a dictionary of {'VO1':jobs, 'VO2':jobs, [...]}
         if self._initial_job_mix != None:
@@ -92,15 +95,41 @@ class JobScheduler():
     def get_number_of_cores(self):
         return self._cluster.get_number_of_cores()
 
+    # Drain period: stop generating new jobs (regular incoming mix). Jobs already generated keep
+    # moving: the temporal shifter still releases held jobs and the cluster still runs them.
+    # The job-mix settings are left untouched so they are still reported correctly in parameters/summaries.
+    def set_draining(self, draining=True):
+        self._draining = draining
+
+    @property
+    def draining(self):
+        return self._draining
+
+    # True if this scheduler will still generate jobs in a later step (always False once draining).
+    def generates_future_jobs(self):
+        if self._draining:
+            return False
+        return bool(self._regular_incoming_jobs)
+
     # Each step: processes held jobs (the temporal shifter may release some), then generates new jobs when
-    # a configured interval has elapsed and sends them to the global queue.
+    # a configured interval has elapsed and sends them to the global queue. While draining only the first part runs.
     def update(self):
-        # Jobs to be submitted while the simulation is ongoing
-        # Format for regular jobs is a tuple of a dictionary of [{'VO1':jobs per X seconds, 'VO2':jobs per X seconds, [...]}, X]
+        self.release_held_jobs()
+        if not self._draining:
+            self.generate_due_jobs()
+
+    # Lets the temporal-shifting policy release held jobs to the local cluster.
+    def release_held_jobs(self):
         current_time = self._simulation_time.get_current_datetime()
         current_CI = self._cluster.get_current_carbon_intensity()
         self._temporal_shifter.update(current_time, current_CI, submit_target=self._cluster)
-        
+
+    # Creates the new jobs that are due now (the regular incoming mix) and sends them to the global queue.
+    def generate_due_jobs(self):
+        # Format for regular jobs is a tuple of a dictionary of [{'VO1':jobs per X seconds, 'VO2':jobs per X seconds, [...]}, X]
+        current_time = self._simulation_time.get_current_datetime()
+
+        # if not self._draining --> Indent
         if self._regular_incoming_jobs != None:
             for index, job_schedule in enumerate(self._regular_incoming_jobs):
                 if len(job_schedule) != 2:

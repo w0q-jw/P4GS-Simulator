@@ -1,14 +1,6 @@
-#!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
-# For more information about rights and fair use please refer to src/Main.py.
-# ===========================================================================
-
 # ExperimentLauncher - a small Tkinter form for setting up and starting an ORACLE-D experiment.
 #   It is a thin configuration layer only: it collects settings, validates them with
 #   util.ExperimentConfig, writes a global config JSON, and runs the normal entry point
-#   (src/Main.py) with ORACLE_CONFIG pointing at that file. No scheduling logic lives here.
-#
-#   Run from the project folder:  python3 src/ExperimentLauncher.py
 
 import glob
 import json
@@ -28,6 +20,11 @@ DEFAULT_OUTPUT = os.path.join(CONFIG_DIR, "gui_experiment.json")
 sys.path.insert(0, SRC_DIR)
 
 from util import ExperimentConfig as EC  # noqa: E402
+
+MECHANISM_NOTE = ("All four run on the same seed, then each is compared with baseline:\n"
+                  "baseline = origin_site + submit_immediately    spatial = chosen routing + submit_immediately\n"
+                  "temporal = origin_site + sustainable_queue      combinational = chosen routing + sustainable_queue")
+MECHANISMS = ("baseline", "spatial", "temporal", "combinational")
 
 PARQUET_LABEL = "parquet (experimental, not runnable yet)"
 
@@ -54,6 +51,11 @@ def build_config(values, template):
     sim["desired_starttime"] = values["start"]
     sim["simulation_length"] = values["length_s"]
     sim["timestep"] = values["timestep_s"]
+    # Optional drain period after simulation_length (0 / absent = hard stop). Unfinished jobs are reported.
+    if values.get("drain_s"):
+        sim["max_drain_time"] = values["drain_s"]
+    else:
+        sim.pop("max_drain_time", None)
     routing = {"policy": values["routing"]}
     if values["routing"] != "origin_site":
         routing["k"] = values["k"]
@@ -68,7 +70,8 @@ def build_config(values, template):
     output["run_label"] = values["run_label"]
     config["experiment"] = {
         "generated_by": "src/ExperimentLauncher.py",
-        "temporal_policy": values["temporal"],
+        # The temporal policy is NOT chosen here: ExperimentRunner sets it per mechanism
+        # (submit_immediately for baseline/spatial, sustainable_queue for temporal/combinational).
         "seed": values["seed"],
         "workload": {"level": values["level"], "source": values["source"]},
     }
@@ -100,7 +103,7 @@ class Launcher(tk.Tk):
             ttk.Label(form, text=text).grid(row=r, column=0, sticky="w", pady=3, padx=(0, 10))
 
         self.v = {name: tk.StringVar() for name in
-                  ("routing", "k", "origin_bias", "temporal", "start", "hours", "timestep",
+                  ("routing", "k", "origin_bias", "start", "hours", "timestep", "drain",
                    "seed", "label", "level", "source", "outfile")}
 
         label("Spatial routing policy", row)
@@ -118,9 +121,8 @@ class Launcher(tk.Tk):
         self.ob_entry.pack(side="left", padx=4)
         row += 1
 
-        label("Temporal policy", row)
-        ttk.Combobox(form, textvariable=self.v["temporal"], values=EC.TEMPORAL_POLICIES,
-                     state="readonly").grid(row=row, column=1, sticky="ew")
+        label("Mechanisms run", row)
+        ttk.Label(form, text=MECHANISM_NOTE, justify="left").grid(row=row, column=1, sticky="w")
         row += 1
 
         label("Enabled sites", row)
@@ -135,7 +137,8 @@ class Launcher(tk.Tk):
         row += 1
 
         for key, text in (("start", "Start time (YYYY-MM-DD HH:MM)"), ("hours", "Simulation duration (hours)"),
-                          ("timestep", "Timestep (seconds)"), ("seed", "Fixed seed (blank = random)"),
+                          ("timestep", "Timestep (seconds)"),
+                          ("drain", "Max drain time (hours, 0 = hard stop)"), ("seed", "Fixed seed (blank = random)"),
                           ("label", "Run label")):
             label(text, row)
             ttk.Entry(form, textvariable=self.v[key]).grid(row=row, column=1, sticky="ew")
@@ -160,6 +163,7 @@ class Launcher(tk.Tk):
         self.run_button = ttk.Button(buttons, text="Save and run", command=self.on_run)
         self.run_button.pack(side="left")
         ttk.Button(buttons, text="Show effective config", command=self.on_show_effective).pack(side="left", padx=6)
+        ttk.Button(buttons, text="Show results", command=self.on_show_results).pack(side="left")
         row += 1
 
         self.status = tk.StringVar(value="Ready.")
@@ -177,10 +181,10 @@ class Launcher(tk.Tk):
         self.v["routing"].set(routing.get("policy", "origin_site"))
         self.v["k"].set(str(routing.get("k", 0)))
         self.v["origin_bias"].set(str(routing.get("origin_bias", 1.0)))
-        self.v["temporal"].set(exp.get("temporal_policy", "submit_immediately"))
         self.v["start"].set(sim.get("desired_starttime", "2026-01-05 16:00"))
         self.v["hours"].set(f'{sim.get("simulation_length", 604800) / 3600:g}')
         self.v["timestep"].set(str(sim.get("timestep", 600)))
+        self.v["drain"].set(f'{sim.get("max_drain_time", 0) / 3600:g}')
         self.v["seed"].set("" if exp.get("seed") is None else str(exp["seed"]))
         self.v["label"].set(self.template.get("output", {}).get("run_label", "gui_experiment"))
         self.v["level"].set(exp.get("workload", {}).get("level", "medium"))
@@ -210,6 +214,7 @@ class Launcher(tk.Tk):
 
         hours = number("hours", float, "Duration")
         timestep = number("timestep", int, "Timestep")
+        drain_h = number("drain", float, "Max drain time")
         k = number("k", float, "k") if self.v["routing"].get() != "origin_site" else 0.0
         ob = number("origin_bias", float, "origin_bias") \
             if self.v["routing"].get() == "origin_capacity_aware_CI" else 1.0
@@ -223,7 +228,7 @@ class Launcher(tk.Tk):
         length_s = int(round(hours * 3600)) if hours is not None else None
         values = {
             "routing": self.v["routing"].get(), "k": k, "origin_bias": ob,
-            "temporal": self.v["temporal"].get(), "start": self.v["start"].get().strip(),
+            "drain_s": int(round(drain_h * 3600)) if drain_h is not None else None, "start": self.v["start"].get().strip(),
             "length_s": length_s, "timestep_s": timestep, "seed": seed,
             "run_label": self.v["label"].get().strip(), "level": self.v["level"].get(),
             "source": "parquet" if self.v["source"].get() == PARQUET_LABEL else "synthetic",
@@ -243,6 +248,9 @@ class Launcher(tk.Tk):
         if errors:
             return config, errors, []
         more_errors, warnings = EC.validate(config, CONFIG_DIR, data_dir=PROJECT_DIR, for_launch=for_launch)
+        if config["Simulation"]["routing"]["policy"] == "origin_site":
+            warnings.append("Routing policy is origin_site: spatial and combinational will be identical to "
+                            "baseline and temporal. Choose capacity_aware_CI or origin_capacity_aware_CI to test spatial shifting.")
         return config, more_errors, warnings
 
     def show(self, text):
@@ -301,7 +309,7 @@ class Launcher(tk.Tk):
             header += (f"# NOTE: ORACLE_SEED={os.environ['ORACLE_SEED']} is set in your shell; it is ignored here "
                        "so the seed field above is used.\n")
         self.show(header + "# ORACLE-D output:\n")
-        self.status.set("Running... (baseline first, then the policy run)")
+        self.status.set("Running... (baseline, spatial, temporal, combinational, one after another)")
         self.run_button.configure(state="disabled")
         self.process = start_main(path)
         threading.Thread(target=self._pump, daemon=True).start()
@@ -321,6 +329,9 @@ class Launcher(tk.Tk):
                 break
             self.text.insert("end", line)
             self.text.see("end")
+            mech = parse_mechanism(line)
+            if mech:
+                self.status.set(f"Running {mech} mechanism ({MECHANISMS.index(mech) + 1} of {len(MECHANISMS)})...")
             found = parse_run_dir(line)
             if found:
                 self.run_dir = found
@@ -332,6 +343,20 @@ class Launcher(tk.Tk):
         self.run_button.configure(state="normal")
         where = self.run_dir or "(not reported)"
         self.status.set(f"{'Finished' if code == 0 else f'Failed (exit code {code})'}. Run output directory: {where}")
+
+    def on_show_results(self):
+        """Show every mechanism's carbon_savings_summary.txt (each starts with its mechanism name)."""
+        if not self.run_dir:
+            self.status.set("No finished run yet.")
+            return
+        parts = []
+        for mech in MECHANISMS[1:]:   # baseline is the reference, so it has no comparison file
+            path = os.path.join(self.run_dir, mech, "carbon_savings_summary.txt")
+            if os.path.isfile(path):
+                with open(path) as f:
+                    parts.append(f.read())
+        self.show("\n\n".join(parts) or "No carbon_savings_summary.txt files found in this run.")
+        self.status.set(f"Comparison summaries of {self.run_dir} (charts are in its charts/ folder)")
 
     def on_show_effective(self):
         if not self.run_dir:
@@ -352,6 +377,15 @@ def start_main(config_path):
     env.pop("ORACLE_SEED", None)
     return subprocess.Popen([sys.executable, os.path.join(SRC_DIR, "Main.py")], cwd=PROJECT_DIR, env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+
+def parse_mechanism(line):
+    """'Running spatial Scheduling Mechanism...' -> 'spatial' (else None)."""
+    line = line.strip()
+    if line.startswith("Running ") and line.endswith(" Scheduling Mechanism..."):
+        name = line[len("Running "):-len(" Scheduling Mechanism...")]
+        return name if name in MECHANISMS else None
+    return None
 
 
 def parse_run_dir(line):

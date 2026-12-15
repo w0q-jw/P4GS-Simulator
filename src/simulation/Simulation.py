@@ -71,9 +71,23 @@ class Simulation():
         self._simulation_time = SimulationTime(config, self.desiredStartTime) #If you want this to be set to the current time, set desiredStartTime to None
         self._simulation_length = config["Simulation"]["simulation_length"] # Desired maximum length of the simulation in seconds. (For one year 365*24*3600)
         self._simulation_time._timestep_seconds = config["Simulation"]["timestep"] # Simulation time step in seconds. #Steve was using 200
+
+        # Drain / completion period. When simulation_length (the nominal end) is reached, job generation stops
+        # but routing, temporal release and execution carry on until every existing job has finished, or until
+        # max_drain_time seconds have passed. max_drain_time absent or 0 = legacy behaviour (hard stop).
+        self._max_drain_time = config["Simulation"].get("max_drain_time") or 0
+        self._drain_enabled = self._max_drain_time > 0
+        self._draining = False
+        self._nominal_end_sim_seconds = None
+        self._nominal_end_datetime = None
+        self._drain_duration_seconds = None
+
         # Finds the half-hour time segment to which the start of the simulation belongs and the one after the end time.
+        # The carbon-intensity data is loaded up to the latest possible end (nominal end + max drain), so drain
+        # emissions use real CI values. The nominal final segment bounds the window the temporal policy sees.
         self._simulation_starting_segment = self._simulation_time.find_hh_segment(self._simulation_time._time)
-        self._simulation_maxfinal_segment = self._simulation_time.find_hh_segment(self._simulation_time._time + timedelta(seconds=self._simulation_length), 'next')
+        self._simulation_nominal_final_segment = self._simulation_time.find_hh_segment(self._simulation_time._time + timedelta(seconds=self._simulation_length), 'next')
+        self._simulation_maxfinal_segment = self._simulation_time.find_hh_segment(self._simulation_time._time + timedelta(seconds=self._simulation_length + self._max_drain_time), 'next')
 
         self.routing_policy_name = config["Simulation"]["routing"]["policy"]
         self._verbosity = config["output"]["verbosity"]
@@ -83,7 +97,7 @@ class Simulation():
         self._finish_reason = None
         self._global_logger = None
         self._simtottime = None
-               
+
         self._site_list = []
         for index, cluster_config in enumerate(cluster_configs, start=1):
             site = self._build_site(cluster_config, index)
@@ -170,6 +184,14 @@ class Simulation():
                     linesofimport.append(line)    
                     
         CIntendata = linesofimport
+        # With a drain period the data must reach past the nominal end; past the last loaded row the cluster
+        # reuses that row's value (Cluster._get_carbon_data_row), so drain emissions would be approximate.
+        if self._drain_enabled and CIntendata:
+            last_loaded = datetime.strptime(CIntendata[-1][0], '%Y-%m-%dT%H:%M:%S')
+            if last_loaded + timedelta(minutes=30) < self._simulation_maxfinal_segment:
+                logger.warning('Carbon-intensity data for %s ends at %s, before the latest possible drain end %s. '
+                               'Drain emissions after that point reuse the last value.',
+                               site_id, CIntendata[-1][0], datafinal_str)
         CIThresholdValue = cluster_config["carbon_intensity"]["high_CI_threshold"] #  200gCO2e/kWh - This roughly corresponds to what is labelled 'high' in the UK. For Germany I'll put this at 400
 
 
@@ -212,6 +234,7 @@ class Simulation():
         
         # Class to record statistics
         datalogger = DataLogger(cluster_config)
+        datalogger.set_mechanism(self._config["output"].get("mechanism"), self._config["output"].get("mechanism_detail"))
         cluster.set_datalogger_handlers(datalogger.job_submit, 
                                               datalogger.job_start, 
                                               datalogger.job_finish,
@@ -248,10 +271,14 @@ class Simulation():
 
         temporal_shifting_cfg = cluster_config.get("temporal_shifting", {})
         temporal_policy_name = temporal_shifting_cfg.get("policy", "none")
+        # The temporal policy sets its CI percentile thresholds from the data it is given. Pass only the nominal
+        # window so that adding a drain period does not shift those thresholds (ISO timestamps compare as strings).
+        nominal_end_str = datetime.strftime(self._simulation_nominal_final_segment, '%Y-%m-%dT%H:%M:%S')
+        nominal_ci_data = [row for row in site.cluster._carbondata if row[0] < nominal_end_str]
         temporal_policy = TemporalShiftingFactory.create_temporal_policy(
             policy_name=temporal_policy_name,
             site_id=site.site_id,
-            carbon_intensity_data=site.cluster._carbondata,
+            carbon_intensity_data=nominal_ci_data,
         )
 
         job_scheduler = JobScheduler(self._simulation_time, site.cluster, cluster_config["jobs"]["initial_mix"],jobs_refill,
@@ -278,8 +305,14 @@ class Simulation():
         self._finish_reason = reason
         self._simtottime = self._simulation_time.get_current_datetime() - self._simulation_time.get_start_datetime()
         realtottime = datetime.now() - self._simulation_time.get_origin_datetime()
+        if self._draining:
+            # DrainDuration = ActualCompletionTime - NominalEndTime
+            self._drain_duration_seconds = self._simtottime.total_seconds() - self._nominal_end_sim_seconds
         for site in self._site_list:
             site.data_logger.set_jobs_generated(site.job_scheduler._total_jobs_generated)
+            if self._draining:
+                site.data_logger.set_drain_result(site.finish_sim_seconds, site.finish_reason,
+                                                  self._site_outstanding_jobs(site), self._max_drain_time)
             site.data_logger.print_summary(True, self._jobdescript, site.finish_sim_seconds, self._simulation_time.get_timestep(), 
                                            realtottime.total_seconds(), print_console = False)
 
@@ -308,11 +341,21 @@ class Simulation():
             if self._verbosity in ["medium", "high"]:
                 logger.info(f'You have been running for a set amount of time! Time to stop')
                 logger.info(f'Ending simulation at {self._simulation_time.get_current_datetime()}')
+        elif reason in ('drain_complete', 'drain_limit_reached'):
+            if reason == 'drain_complete':
+                logger.info('Drain complete: all pre-existing jobs finished.')
+            else:
+                logger.warning('Drain limit reached: %d jobs left unfinished.',
+                               sum(self._site_outstanding_jobs(site) for site in self._site_list))
+            logger.info(f'Nominal end {self._nominal_end_datetime}, actual completion '
+                        f'{self._simulation_time.get_current_datetime()}, drain duration '
+                        f'{self._drain_duration_seconds/3600:.2f} hours')
 
 
     def _build_global_datalogger(self):
         global_logger = DataLogger(self._config)
         global_logger._site_id = 'all_clusters'
+        global_logger.set_mechanism(self._config["output"].get("mechanism"), self._config["output"].get("mechanism_detail"))
 
         if not self._site_list:
             return global_logger
@@ -343,11 +386,63 @@ class Simulation():
             site.site_id: site.data_logger._jobs_finished
             for site in self._site_list
         }
+        if self._draining:
+            # Sum each site's drain snapshot; the all-cluster times are the global nominal and completion times.
+            global_logger.combine_drain_info([datalogger._drain_info for datalogger in dataloggers],
+                                             self._nominal_end_sim_seconds, self._simtottime.total_seconds(),
+                                             self._finish_reason, self._max_drain_time)
         return global_logger
 
 
+    # True if any site will still generate jobs in a later step. Always False while draining, because
+    # generation has been switched off (otherwise synthetic runs, which always have a regular mix, never finish).
     def future_jobs_expected(self):
-        return any(site.job_scheduler._regular_incoming_jobs for site in self._site_list)
+        return any(site.job_scheduler.generates_future_jobs() for site in self._site_list)
+
+    # Number of jobs a site still has to deal with: held by its temporal policy, queued, or running on a node.
+    def _site_outstanding_jobs(self, site):
+        held = site.job_scheduler._temporal_shifter.held_jobs
+        queued = len(site.cluster._queued_jobs)
+        running = sum(len(worker_node.jobs) for worker_node in site.cluster._worker_nodes)
+        return held + queued + running
+
+    # A site's work is complete when nothing is waiting to be routed to it (global queue empty), nothing is
+    # held by its temporal policy, and its cluster has no queued or running jobs. Uses live checks rather than
+    # cluster._mission_accomplished, which is never reset once set.
+    def _site_work_complete(self, site):
+        return (not self._global_scheduler.has_jobs()
+                and site.job_scheduler._temporal_shifter.held_jobs == 0
+                and not site.cluster.has_queued_jobs()
+                and not site.cluster.has_running_jobs())
+
+    # All work is complete when: 1. the global queue is empty, 2. every site's temporal queue and cluster are
+    # empty, and 3. no future jobs are expected.
+    def _all_work_complete(self):
+        return (not self._global_scheduler.has_jobs()
+                and not self.future_jobs_expected()
+                and all(self._site_work_complete(site) for site in self._site_list))
+
+    # Phase 1 -> Phase 2: called once when the nominal end (simulation_length) is reached.
+    # Stops job generation at every site and snapshots each logger so drain-period figures can be reported.
+    def _start_drain(self, simtottime):
+        self._draining = True
+        self._nominal_end_sim_seconds = simtottime.total_seconds()
+        self._nominal_end_datetime = self._simulation_time.get_current_datetime()
+        outstanding_total = 0
+        for site in self._site_list:
+            site.job_scheduler.set_draining()
+            outstanding = self._site_outstanding_jobs(site)
+            outstanding_total += outstanding
+            site.data_logger.mark_nominal_end(self._nominal_end_sim_seconds, outstanding)
+        message = (f'Nominal end reached at {self._nominal_end_datetime}: job generation stopped, draining '
+                   f'{outstanding_total} outstanding jobs (max drain {self._max_drain_time/3600:g} hours)')
+        logger.info(message)
+        print(message)
+
+    def _mark_site_finished(self, site, reason, elapsed):
+        site.finished = True
+        site.finish_reason = reason
+        site.finish_sim_seconds = elapsed
 
     def _write_simulation_parameters(self, site, simulation_parameters):
         run_dir = site.data_logger._run_dir
@@ -377,6 +472,7 @@ class Simulation():
             "start_time": str(self._simulation_time.get_start_datetime()),
             "max_end_time": str(self._simulation_time.get_start_datetime() + timedelta(seconds=self._simulation_length)),
             "simulation_length_seconds": self._simulation_length,
+            "max_drain_time_seconds": self._max_drain_time,
             "timestep_seconds": self._simulation_time.get_timestep(),
             "savings_policy": site.cluster._energy_saving_try,
             "carbon_intensity": {
@@ -414,8 +510,9 @@ class Simulation():
         return '\n'.join([
             f'Site ID: {simulation_parameters["site_id"]}',
             f'  start_time: {simulation_parameters["start_time"]}',
-            f'  max_end_time: {simulation_parameters["max_end_time"]}',
+            f'  max_end_time (nominal end): {simulation_parameters["max_end_time"]}',
             f'  simulation_length_seconds: {simulation_parameters["simulation_length_seconds"]}',
+            f'  max_drain_time_seconds: {simulation_parameters["max_drain_time_seconds"] or "off (hard stop at max_end_time)"}',
             f'  timestep_seconds: {simulation_parameters["timestep_seconds"]}',
             f'  savings_policy: {simulation_parameters["savings_policy"]}',
             f'  carbon_intensity_file: {carbon_intensity["file"]}',
@@ -447,42 +544,78 @@ class Simulation():
     #   1. Generates and releases jobs (each site's JobScheduler.update).
     #   2. Routes jobs to computing sites (GlobalJobQueue.update).
     #   3. Updates clusters and runs jobs on worker nodes (Cluster.update).
-    #   4. Advances time until the simulation finishes (no work left, or simulation_length reached).
+    #   4. Advances time until the simulation finishes.
+    # Phase 1 (normal): runs until no work is left or simulation_length (the nominal end) is reached.
+    # Phase 2 (drain, only if Simulation.max_drain_time > 0): no new jobs are generated, but held jobs are
+    #   still released, routed and executed until all of them finish or max_drain_time has passed.
+    # Without max_drain_time the run stops at simulation_length (legacy behaviour).
     def start(self):
         while True:
             simtottime  = self._simulation_time.get_current_datetime() - self._simulation_time.get_start_datetime() # Simulated Time
+            elapsed = simtottime.total_seconds()
             for site in self._site_list:
                 if site.finished:
                     continue
-            # Update the state of the scheduler
+                # Update the state of the scheduler: release held jobs, and generate new jobs unless draining.
                 site.job_scheduler.update()
-            # Update the state of the cluster
+            # Route jobs from the global queue to sites.
             self._global_scheduler.update()
 
             for site in self._site_list:
                 if site.finished:
                     continue
+                # Update the state of the cluster
                 site.cluster.update()
+
+                if self._draining:
+                    # Phase 2 end condition (per site): everything this site held, queued or ran has finished.
+                    if self._site_work_complete(site):
+                        self._mark_site_finished(site, 'drain_complete', elapsed)
+                    continue
+
                 # First end condition: When we have no jobs running and no more jobs to submit. Flag will be activate in the cluster update.
                 if site.cluster._mission_accomplished == True:
                     if (not self._global_scheduler.has_jobs() and not self.future_jobs_expected() and
                     not site.job_scheduler._temporal_shifter.held_jobs>0):
-                        site.finished = True
-                        site.finish_reason = 'no_jobs'
-                        site.finish_sim_seconds = simtottime.total_seconds()
+                        self._mark_site_finished(site, 'no_jobs', elapsed)
 
-            # Second end condition: When the configured simulation length has elapsed.
-            if simtottime.total_seconds() >= self._simulation_length:
+            # Second end condition: the configured simulation length (nominal end) has elapsed.
+            if elapsed >= self._simulation_length and not self._draining:
+                if self._drain_enabled:
+                    # Phase 1 -> Phase 2: stop generating jobs, keep releasing/routing/executing existing ones.
+                    self._start_drain(simtottime)
+                    for site in self._site_list:
+                        if not site.finished and self._site_work_complete(site):
+                            self._mark_site_finished(site, 'drain_complete', elapsed)
+                else:
+                    # Legacy behaviour (no max_drain_time): hard stop at the nominal end.
+                    for site in self._site_list:
+                        if not site.finished:
+                            self._mark_site_finished(site, 'time_limit', elapsed)
+
+            # Phase 2 normal exit: every pre-existing job has completed.
+            if self._draining and self._all_work_complete():
                 for site in self._site_list:
                     if not site.finished:
-                        site.finished = True
-                        site.finish_reason = 'time_limit'
-                        site.finish_sim_seconds = simtottime.total_seconds()
+                        self._mark_site_finished(site, 'drain_complete', elapsed)
+                self._finish('drain_complete')
+                return
+
+            # Phase 2 safety exit: the drain has hit max_drain_time; remaining work is left unfinished.
+            if self._draining and elapsed - self._nominal_end_sim_seconds >= self._max_drain_time:
+                for site in self._site_list:
+                    if not site.finished:
+                        self._mark_site_finished(site, 'drain_limit_reached', elapsed)
+                logger.warning('Drain limit of %s s reached with work still outstanding.', self._max_drain_time)
+                self._finish('drain_limit_reached')
+                return
 
             if all(site.finished for site in self._site_list):
-                self._finalise('all_clusters_finished')
-                print(f'Simulation Finished. Check logs directory for output')
+                self._finish('all_clusters_finished')
                 return
-            
-            self._simulation_time.advance()             
-            
+
+            self._simulation_time.advance()
+
+    def _finish(self, reason):
+        self._finalise(reason)
+        print(f'Simulation Finished ({reason}). Check logs directory for output')

@@ -33,6 +33,8 @@ import logging
 import numpy as np
 import random
 
+from ExperimentRunner import ExperimentRunner # Runs baseline, and all other scheduling mechanisms sequentially
+from datalogger.MechanismCharts import plot_mechanism_comparison
 
 # Main.py - entry point for a paired ORACLE-D run.
 #   1. Generates a random seed.
@@ -138,11 +140,9 @@ if __name__ == '__main__':
             "sites": cluster_configs,
         }, outfile, indent=4)
         outfile.write('\n')
-    # Baseline = the same sites and workload, but origin-site routing and immediate job submission.
-    baseline_config, baseline_cluster_configs = Simulation.baseline_config(config, cluster_configs, run_dir)
-
 
     # Run the baseline simulation (its console output is suppressed).
+    """
     logger.info("Running baseline simulation with no carbon savings policy") 
     print(f"Running baseline simulation with no carbon savings policy")
     random.seed(run_seed)
@@ -160,12 +160,27 @@ if __name__ == '__main__':
     np.random.seed(run_seed)
     sim = Simulation(config, cluster_configs)
     sim.start()
+"""
+    runner = ExperimentRunner(config, cluster_configs, run_dir, run_seed)
+    simulations = runner.run_all()
+    print("All Scheduling Mechanisms Completed.")
 
-    # Compare the policy run with the baseline and write carbon_savings_summary.txt to the run directory.
-    comparison = sim.compare_to_baseline(baseline_sim, run_seed)
-    sim.print_comparison(comparison, run_dir)
+    # Compare every mechanism with the baseline; each summary goes in that mechanism's directory.
+    baseline_sim = simulations["baseline"]
+    for mechanism, sim in simulations.items():
+        if mechanism == "baseline":
+            continue
+        print(f"\n=== {mechanism} vs baseline ===")
+        comparison = sim.compare_to_baseline(baseline_sim, run_seed)
+        sim.print_comparison(comparison, os.path.join(run_dir, mechanism))
+
+    # Per-site bar charts (carbon emitted, jobs completed vs baseline) -> <run_dir>/charts/
+    chart_paths = plot_mechanism_comparison(simulations, run_dir, ExperimentRunner.MECHANISMS)
+    print(f"Mechanism charts written to {os.path.join(run_dir, 'charts')}")
     print(f'Simulation Finished. Check logs directory for output')
 
     sys.exit(0)
     #sim2 = Simulation('eveningclock') # Clock down the node at 5pm and up at 9pm
     #sim2.start()
+
+

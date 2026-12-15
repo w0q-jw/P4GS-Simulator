@@ -59,6 +59,11 @@ class DataLogger():
         self._site_job_totals = {}
         self._site_job_started_totals = {}
         self._site_job_finished_totals = {}
+        # Drain / completion period (filled by mark_nominal_end and set_drain_result; None = no drain ran).
+        self._drain_info = None
+        # Scheduling mechanism ("baseline", "spatial", ...) written at the top of the summary files.
+        self._mechanism = None
+        self._mechanism_detail = None
 
         # verbosity
         self._verbosity = config["output"]["verbosity"]
@@ -67,8 +72,107 @@ class DataLogger():
 
         self._site_id = config.get("site_id", config.get("output", {}).get("site_id", "site"))
 
+    def set_mechanism(self, mechanism, detail=None):
+        self._mechanism = mechanism
+        self._mechanism_detail = detail
+
+    # Header lines naming the scheduling mechanism that produced a summary file.
+    def _mechanism_lines(self):
+        if not self._mechanism:
+            return []
+        lines = [f'Scheduling mechanism: {self._mechanism}']
+        if self._mechanism_detail:
+            lines.append(f'Settings            : {self._mechanism_detail}')
+        return lines + ['']
+
     def set_simulation_parameters(self, simulation_parameters):
         self._simulation_parameters = simulation_parameters
+
+    # Drain period: snapshot the running totals at the nominal end (simulation_length) so the work done and
+    # emissions caused after it can be reported separately (drain value = final total - snapshot).
+    def mark_nominal_end(self, nominal_end_s, outstanding_jobs):
+        self._drain_info = {
+            "nominal_end_s": nominal_end_s,
+            "outstanding_at_nominal_end": outstanding_jobs,
+            "energy_at_nominal_end_kwh": self._total_energy_consumed,
+            "carbon_at_nominal_end_g": self._total_carbon_consumed,
+            "started_at_nominal_end": self._jobs_started,
+            "finished_at_nominal_end": self._jobs_finished,
+            "actual_end_s": None,
+            "finish_reason": None,
+            "unfinished_at_end": None,
+            "max_drain_time_s": None,
+        }
+
+    # Drain period: records when this site finished, why, and how many jobs were still outstanding.
+    def set_drain_result(self, actual_end_s, finish_reason, unfinished_jobs, max_drain_time_s):
+        if self._drain_info is None:
+            return
+        self._drain_info.update({
+            "actual_end_s": actual_end_s,
+            "finish_reason": finish_reason,
+            "unfinished_at_end": unfinished_jobs,
+            "max_drain_time_s": max_drain_time_s,
+        })
+
+    # All-clusters logger: sums the per-site drain snapshots.
+    def combine_drain_info(self, site_drain_infos, nominal_end_s, actual_end_s, finish_reason, max_drain_time_s):
+        site_drain_infos = [info for info in site_drain_infos if info]
+        if not site_drain_infos:
+            return
+        summed = ("outstanding_at_nominal_end", "energy_at_nominal_end_kwh", "carbon_at_nominal_end_g",
+                  "started_at_nominal_end", "finished_at_nominal_end", "unfinished_at_end")
+        self._drain_info = {key: sum(info[key] or 0 for info in site_drain_infos) for key in summed}
+        self._drain_info.update({
+            "nominal_end_s": nominal_end_s,
+            "actual_end_s": actual_end_s,
+            "finish_reason": finish_reason,
+            "max_drain_time_s": max_drain_time_s,
+        })
+
+    # Drain-period figures derived from the snapshot and the final totals (None if no drain ran).
+    def _drain_summary(self):
+        info = self._drain_info
+        if info is None:
+            return None
+        actual_end_s = info["actual_end_s"] if info["actual_end_s"] is not None else info["nominal_end_s"]
+        return {
+            "nominal_end_hours": info["nominal_end_s"]/3600,
+            "actual_completion_hours": actual_end_s/3600,
+            "drain_duration_hours": (actual_end_s - info["nominal_end_s"])/3600,
+            "max_drain_time_hours": (info["max_drain_time_s"] or 0)/3600,
+            "finish_reason": info["finish_reason"],
+            "jobs_outstanding_at_nominal_end": info["outstanding_at_nominal_end"],
+            "jobs_started_after_nominal_end": self._jobs_started - info["started_at_nominal_end"],
+            "jobs_finished_after_nominal_end": self._jobs_finished - info["finished_at_nominal_end"],
+            "jobs_unfinished_at_end": info["unfinished_at_end"],
+            "energy_before_nominal_end_kwh": info["energy_at_nominal_end_kwh"],
+            "energy_during_drain_kwh": self._total_energy_consumed - info["energy_at_nominal_end_kwh"],
+            "carbon_before_nominal_end_kg": info["carbon_at_nominal_end_g"]/1e3,
+            "carbon_during_drain_kg": (self._total_carbon_consumed - info["carbon_at_nominal_end_g"])/1e3,
+        }
+
+    def _format_drain_lines(self):
+        drain = self._drain_summary()
+        if drain is None:
+            return []
+        return [
+            f'Drain / completion period',
+            f'-------------------------',
+            f'Nominal end time                   : {drain["nominal_end_hours"]:4.1f} hours',
+            f'Actual completion time             : {drain["actual_completion_hours"]:4.1f} hours',
+            f'Drain duration                     : {drain["drain_duration_hours"]:4.1f} hours (limit {drain["max_drain_time_hours"]:g} hours)',
+            f'Drain finish reason                : {drain["finish_reason"]}',
+            f'Jobs outstanding at nominal end    : {drain["jobs_outstanding_at_nominal_end"]}',
+            f'Jobs started after nominal end     : {drain["jobs_started_after_nominal_end"]}',
+            f'Jobs finished after nominal end    : {drain["jobs_finished_after_nominal_end"]}',
+            f'Jobs unfinished at end             : {drain["jobs_unfinished_at_end"]}',
+            f'Energy up to nominal end           : {drain["energy_before_nominal_end_kwh"]:3.2f} kWh',
+            f'Energy during drain                : {drain["energy_during_drain_kwh"]:3.2f} kWh',
+            f'CO2e emissions up to nominal end   : {drain["carbon_before_nominal_end_kg"]:.3f} kg',
+            f'CO2e emissions during drain        : {drain["carbon_during_drain_kg"]:.3f} kg',
+            '',
+        ]
 
     def set_jobs_generated(self, jobs_generated):
         self._jobs_generated = jobs_generated
@@ -222,6 +326,8 @@ class DataLogger():
         return [
         f'Carbon Savings Summary',
         f'=======================',
+        *self._mechanism_lines(),
+        f'Compared against    : baseline',
         f'',
         f'Random seed used             : {comparison["random_seed"]}',
         f'Percentage of baseline jobs completed: {comparison["percentage_of_baseline_jobs_completed"]:.2f} %',
@@ -293,12 +399,14 @@ class DataLogger():
                 "average_per_job_g": self._avg_carbon_per_job,
                 #"peaktime_percent": self._safe_divide(self._peaktime_carbon_consumed, self._total_carbon_consumed) * 100,
             },
+            "drain": self._drain_summary(),
         }
 
 
 
     def _format_summary_lines(self, total_simulated_time, total_real_time): 
         summary_lines = [
+            *self._mechanism_lines(),
             f'Data centre: {self._site_id}',
             f'========',
             f'Summary',
@@ -325,15 +433,19 @@ class DataLogger():
             #f'Peaktime CO2e emissions percentage : {self._safe_divide(self._peaktime_carbon_consumed, self._total_carbon_consumed)*100:.3f} %',
             ''
         ]
+        summary_lines.extend(self._format_drain_lines())
 
         if self._site_job_totals:
-            summary_lines.extend(self._format_site_job_breakdown('Jobs generated by site', self._site_job_totals, 'jobs'))
+            summary_lines.extend(self._format_site_job_breakdown('Jobs generated by site', self._site_job_totals, 'jobs',
+                'jobs created at each site, before routing; % = share of all generated jobs'))
 
         if self._site_job_started_totals:
-            summary_lines.extend(self._format_site_job_breakdown('Jobs started by site', self._site_job_started_totals, 'started'))
+            summary_lines.extend(self._format_site_job_breakdown('Jobs started by site', self._site_job_started_totals, 'started',
+                'jobs that began running at each site (after routing); % = share of all started jobs'))
 
         if self._site_job_finished_totals:
-            summary_lines.extend(self._format_site_job_breakdown('Jobs finished by site', self._site_job_finished_totals, 'finished'))
+            summary_lines.extend(self._format_site_job_breakdown('Jobs finished by site', self._site_job_finished_totals, 'finished',
+                'jobs that completed at each site; % = share of all finished jobs'))
 
         return summary_lines
 
@@ -351,11 +463,13 @@ class DataLogger():
         return numerator / denominator
 
 
-    def _format_site_job_breakdown(self, title, site_totals, unit_label):
+    def _format_site_job_breakdown(self, title, site_totals, unit_label, meaning=None):
         lines = [
             title,
             '-' * len(title),
         ]
+        if meaning:
+            lines.append(f'({meaning})')
         total_jobs = sum(site_totals.values())
         for site_id, job_count in sorted(site_totals.items()):
             percentage = self._safe_divide(job_count, total_jobs) * 100

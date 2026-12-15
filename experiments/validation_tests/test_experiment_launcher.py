@@ -73,13 +73,18 @@ class GeneratedConfig(unittest.TestCase):
             cfg = L.build_config(values(routing=policy, k=1.3, origin_bias=0.9), TEMPLATE)
             self.assertEqual(cfg["Simulation"]["routing"], expected)
 
-    def test_temporal_policy_reaches_every_site(self):
-        cfg = L.build_config(values(temporal="sustainable_queue"), TEMPLATE)
-        self.assertEqual(cfg["experiment"]["temporal_policy"], "sustainable_queue")
-        sites = [{"jobs": {"initial_mix": {"ATLAS": 1750}, "regular_incoming_mix": {"ATLAS": 80}},
-                  "temporal_shifting": {"policy": "submit_immediately"}} for _ in range(3)]
-        EC.apply_experiment(cfg, sites)
-        self.assertTrue(all(s["temporal_shifting"] == {"policy": "sustainable_queue"} for s in sites))
+    def test_temporal_policy_is_left_to_the_runner(self):
+        # ExperimentRunner sets the temporal policy per mechanism, so the GUI must not pin one.
+        cfg = L.build_config(values(), TEMPLATE)
+        self.assertNotIn("temporal_policy", cfg["experiment"])
+
+    def test_drain_time_is_written_or_removed(self):
+        self.assertEqual(L.build_config(values(drain_s=7200), TEMPLATE)["Simulation"]["max_drain_time"], 7200)
+        self.assertNotIn("max_drain_time", L.build_config(values(drain_s=0), TEMPLATE)["Simulation"])
+
+    def test_mechanism_progress_line(self):
+        self.assertEqual(L.parse_mechanism("Running spatial Scheduling Mechanism...\n"), "spatial")
+        self.assertIsNone(L.parse_mechanism("Running foo Scheduling Mechanism..."))
 
     def test_sites_and_timing(self):
         cfg = L.build_config(values(sites=["RAL.json"], length_s=7200, timestep_s=300), TEMPLATE)
@@ -101,8 +106,8 @@ class Validation(unittest.TestCase):
         self.assertEqual(validate(L.build_config(values(), TEMPLATE)), ([], []))
 
     def test_rejections(self):
-        bad = {"no sites": values(sites=[]), "seed": values(seed=-1), "parquet": values(source="parquet"),
-               "outside CI data": values(start="2027-06-01 00:00")}
+        bad = {"no sites": values(sites=[]), "seed": values(seed=-1),
+                              "outside CI data": values(start="2027-06-01 00:00")}
         for name, v in bad.items():
             with self.subTest(name):
                 errors, _ = validate(L.build_config(v, TEMPLATE))

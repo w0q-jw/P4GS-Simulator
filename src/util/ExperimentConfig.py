@@ -1,20 +1,4 @@
-# SPDX-License-Identifier: Apache-2.0
-# For more information about rights and fair use please refer to src/Main.py.
-# ===========================================================================
-
 # ExperimentConfig - the experiment-facing configuration layer.
-#   A global config file (configs/config.json by default, or the file named by the ORACLE_CONFIG
-#   environment variable) may carry an optional "experiment" block:
-#
-#     "experiment": {
-#         "temporal_policy": "sustainable_queue",    # applied to every enabled site
-#         "seed": 42,                                 # optional; null = random
-#         "workload": {"level": "medium", "source": "synthetic"}
-#     }
-#
-#   Without that block nothing here changes ORACLE-D's behaviour (legacy configs run exactly as before).
-#   Scheduling logic stays in the simulation code; this module only validates settings and copies them
-#   into the per-site dictionaries that Simulation already understands.
 
 import json
 import os
@@ -78,6 +62,8 @@ def apply_experiment(config, cluster_configs):
         applied["temporal_policy"] = temporal
 
     workload = exp.get("workload", {})
+    applied["workload_source"] = workload.get("source", "synthetic")
+
     level = workload.get("level")
     if level:
         factor = WORKLOAD_LEVELS[level]
@@ -88,7 +74,6 @@ def apply_experiment(config, cluster_configs):
             cc["jobs"] = jobs
         applied["workload_level"] = level
         applied["workload_multiplier"] = factor
-    applied["workload_source"] = workload.get("source", "synthetic")
     return applied
 
 
@@ -124,12 +109,29 @@ def validate(config, config_dir, data_dir=None, for_launch=True):
         errors.append(f"Start time must look like 2026-01-05 16:00 (got {sim.get('desired_starttime')!r}).")
 
     length, step = sim.get("simulation_length"), sim.get("timestep")
+    # Optional drain / completion period after simulation_length (absent or 0 = hard stop at simulation_length).
+    max_drain_time = sim.get("max_drain_time")
     if not isinstance(length, int) or length <= 0:
         errors.append("Simulation length must be a whole number of seconds greater than 0.")
     if not isinstance(step, int) or step <= 0:
         errors.append("Timestep must be a whole number of seconds greater than 0.")
     elif isinstance(length, int) and length < step:
         errors.append("Simulation length must be at least one timestep.")
+
+    if max_drain_time is not None:
+        if not isinstance(max_drain_time, int) or isinstance(max_drain_time, bool) or max_drain_time < 0:
+            errors.append(
+                "Maximum drain time must be a whole number of seconds greater than or equal to 0."
+            )
+        elif (
+            max_drain_time > 0
+            and isinstance(step, int)
+            and step > 0
+            and max_drain_time < step
+        ):
+            errors.append(
+                "Maximum drain time must be at least one timestep when enabled."
+            )
 
     routing = sim.get("routing", {})
     if routing.get("policy") not in ROUTING_POLICIES:
@@ -140,6 +142,12 @@ def validate(config, config_dir, data_dir=None, for_launch=True):
             if not isinstance(value, (int, float)) or isinstance(value, bool) or value < minimum:
                 errors.append(f"Routing '{key}' must be a number >= {minimum}.")
 
+    
+
+# --- REMOVE ---
+
+    
+ # --- REMOVE --- 
     sites = config.get("sites", [])
     if not sites:
         errors.append("Enable at least one site.")
@@ -198,5 +206,11 @@ def validate(config, config_dir, data_dir=None, for_launch=True):
             if first is None or start < first or end > last:
                 errors.append(f"{name}: carbon-intensity data covers {first} to {last}, "
                               f"but the simulation runs {start} to {end}.")
+            elif _is_int(max_drain_time) and max_drain_time > 0 and last and end + timedelta(seconds=max_drain_time) > last:
+                warnings.append(f"{name}: carbon-intensity data ends at {last}, before the longest possible drain "
+                                f"end {end + timedelta(seconds=max_drain_time)}; later drain steps reuse the last value.")
     return errors, warnings
 
+
+def _is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
