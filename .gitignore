@@ -1,6 +1,11 @@
 # MacOS style files
 **/.DS_Store
 
+# WP3 k-sensitivity experiment tooling: generated configs and simulation output
+# (regenerate with generate_configs.py / run_matrix.py; see wp3_k_sensitivity/README.md)
+wp3_k_sensitivity/configs/
+wp3_k_sensitivity/results/
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]
