@@ -1,0 +1,14 @@
+# Additional dependencies for the WP3 k-sensitivity tooling (on top of the
+# simulator's own requirements.txt at the repo root).
+#
+# numpy and matplotlib are the simulator's own dependencies (src/ imports both;
+# matplotlib is used by src/datalogger/DataLogger.py and MechanismCharts.py but
+# is not declared in the repo-root requirements.txt -- a pre-existing gap, not
+# something introduced here). Pinned to the versions already used elsewhere in
+# this repo (see experiments/README.md's recorded environment).
+numpy==2.4.3
+matplotlib==3.11.2
+
+# Used only by wp3_k_sensitivity/analyze_results.py and build_report.py (not by
+# the simulator itself):
+python-docx>=1.1
